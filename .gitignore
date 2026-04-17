@@ -1,0 +1,20 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.langgraph_api
+
+# Virtual environments
+.venv
+
+# claude
+.claude
+
+# env
+.env
+
+#testcode file
+testcode/
