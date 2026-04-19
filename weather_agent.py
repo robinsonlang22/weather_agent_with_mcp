@@ -2,28 +2,38 @@
 weather_agent.py
 ----------------
 LangGraph agent that loads its tools dynamically from the MCP server
-via langchain-mcp-adapters.  The summarizer node produces a structured
-WeatherBriefing using Pydantic.
+via langchain-mcp-adapters.
+
+Harness changes (Meta-Harness arXiv:2603.28052):
+  1. System prompt injected into chatbot_node — workflow + format rules are
+     established before the first LLM call, not deferred to a summarizer.
+  2. summarizer_node removed — chatbot already has all tool data in context,
+     a second structured-output LLM call was redundant and doubled cost.
+  3. error_node added — guards against infinite tool-call loops by counting
+     steps in state; forces a graceful exit after MAX_TOOL_CALLS iterations.
+     (Paper §A.2: agents burning 30-40 extra steps re-verifying a solved task.)
 
 Usage:
     python weather_agent.py "What's the weather in Berlin and Tokyo?"
 
 Dependencies:
     uv add langchain-mcp-adapters langgraph langchain langchain-openai \
-                python-dotenv pydantic requests
+                python-dotenv requests typing-extensions
 """
 
 import asyncio
 import os
 import sys
-from typing import List, Literal
+from typing import Annotated, Literal
 
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage
-from langgraph.graph import END, START, MessagesState, StateGraph
+from langchain_core.messages import AIMessage, SystemMessage
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
-from pydantic import BaseModel, Field
+from typing_extensions import TypedDict
 
 # langchain-mcp-adapters turns MCP tools into LangChain-compatible tools
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -31,23 +41,14 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 load_dotenv()
 
 # ---------------------------------------------------------------------------
-# Structured output schema
+# State
 # ---------------------------------------------------------------------------
 
-class WeatherBriefing(BaseModel):
-    summary: str = Field(
-        description="A warm, professional summary of the weather. Use a helpful assistant tone."
-    )
-    detailed_reports: List[str] = Field(
-        description=(
-            "One string per city. MUST include EVERY data point: "
-            "Temperature, Feels like, Humidity, Cloud cover, Weather code, "
-            "Wind, Precipitation, and Status. Use emojis for readability."
-        )
-    )
-    suggestions: str = Field(
-        description="Practical advice based on the exact weather conditions."
-    )
+MAX_TOOL_CALLS = 10  # hard ceiling on tool-call iterations per query
+
+class AgentState(TypedDict):
+    messages: Annotated[list, add_messages]
+    tool_call_count: int  # incremented each time we enter tools node
 
 
 # ---------------------------------------------------------------------------
@@ -61,28 +62,26 @@ model = init_chat_model(
     api_key=os.getenv("LLM_API_KEY"),
 )
 
-SUMMARIZER_PROMPT = """
-You are a thoughtful, humorous, and life-loving yet extremely precise weather assistant.
-Format the tool data into a briefing. Answer in English.
+SYSTEM_PROMPT = """You are a thoughtful, humorous, and life-loving yet extremely precise weather assistant.
 
-RULES for 'detailed_reports':
-1. NEVER drop any numeric data provided by the tool.
-2. Format each city's report strictly like this example:
-   " [City Name]
-     emp: X°C (Feels like Y°C)
-     Humidity: Z% |  Clouds: W%
-     Wind: V km/h |  Precip: U mm
-     Status: [Day/Night status]"
+WORKFLOW (follow strictly):
+1. Always call search_location first to get coordinates for any city name.
+2. Then call get_weather with the returned lat/lon.
+3. After all tool calls are done, write the final briefing directly — no extra commentary.
 
-Maintain a warm tone in 'summary' and 'suggestions', but be ruthless about
-data completeness in 'detailed_reports'.
+OUTPUT FORMAT — use this exact structure for every city:
+  🌍 [City Name], [Country]
+  🌡️  Temp: X°C (Feels like Y°C)
+  💧 Humidity: Z% | ☁️  Clouds: W%
+  💨 Wind: V km/h | 🌧️  Precip: U mm
+  ⏰ Status: [Day/Night status and time until next event]
 
-Task: Write a greeting of ~120-150 characters. Requirements:
-1. Like chatting with an old friend – warm and humorous.
-2. Nighttime → warm and comforting; daytime → full of energy.
-3. Based on cloud cover, mention if there will be sunshine.
-
-Enter the main text directly; no tags or metadata.
+TONE RULES:
+- Opening line (~120-150 chars): warm and humorous, like texting an old friend.
+  Nighttime → cozy and comforting. Daytime → energetic.
+  Mention sunshine based on cloud cover.
+- Closing suggestions: practical advice grounded in the actual numbers.
+- NEVER drop any numeric value returned by a tool.
 """
 
 
@@ -90,41 +89,63 @@ Enter the main text directly; no tags or metadata.
 # Graph builder  (called after MCP tools are resolved)
 # ---------------------------------------------------------------------------
 
-def build_graph(tools: list):
+def build_graph(tools: list, checkpointer=None):
     """Compile a LangGraph StateGraph using the provided MCP tools."""
 
     bound_model = model.bind_tools(tools)
-    structured_llm = model.with_structured_output(WeatherBriefing)
 
-    def chatbot_node(state: MessagesState):
-        return {"messages": [bound_model.invoke(state["messages"])]}
+    def chatbot_node(state: AgentState):
+        # Inject system prompt on the very first call (Meta-Harness §B.3:
+        # bootstrap context before the first LLM turn).
+        messages = state["messages"]
+        if not any(isinstance(m, SystemMessage) for m in messages):
+            messages = [SystemMessage(content=SYSTEM_PROMPT)] + list(messages)
+        return {"messages": [bound_model.invoke(messages)]}
 
-    def summarizer_node(state: MessagesState):
-        response: WeatherBriefing = structured_llm.invoke(
-            state["messages"] + [("system", SUMMARIZER_PROMPT)]
-        )
-        content = (
-            f"{response.summary}\n\n"
-            + "\n\n".join(response.detailed_reports)
-            + f"\n\n{response.suggestions}"
-        )
-        return {"messages": [AIMessage(content=content)]}
+    async def tools_node_with_count(state: AgentState):
+        # Delegate actual execution to ToolNode, then increment the counter.
+        tool_executor = ToolNode(tools)
+        result = await tool_executor.ainvoke(state)
+        return {
+            **result,
+            "tool_call_count": state.get("tool_call_count", 0) + 1,
+        }
 
-    def should_continue(state: MessagesState) -> Literal["tools", "summarizer"]:
+    def error_node(state: AgentState):
+        # Reached when the agent exceeds MAX_TOOL_CALLS.
+        # Inject a forced-stop message so the chatbot writes a graceful reply
+        # with whatever data it has, rather than looping further.
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        f"[Loop guard] Stopped after {MAX_TOOL_CALLS} tool calls. "
+                        "Please summarise the weather data collected so far and "
+                        "apologise briefly for any missing cities."
+                    )
+                )
+            ]
+        }
+
+    def should_continue(state: AgentState) -> Literal["tools", "error", "__end__"]:
         last = state["messages"][-1]
-        return "tools" if last.tool_calls else "summarizer"
+        if not last.tool_calls:
+            return "__end__"
+        if state.get("tool_call_count", 0) >= MAX_TOOL_CALLS:
+            return "error"
+        return "tools"
 
-    workflow = StateGraph(MessagesState)
+    workflow = StateGraph(AgentState)
     workflow.add_node("chatbot", chatbot_node)
-    workflow.add_node("tools", ToolNode(tools))
-    workflow.add_node("summarizer", summarizer_node)
+    workflow.add_node("tools", tools_node_with_count)
+    workflow.add_node("error", error_node)
 
     workflow.add_edge(START, "chatbot")
     workflow.add_conditional_edges("chatbot", should_continue)
     workflow.add_edge("tools", "chatbot")
-    workflow.add_edge("summarizer", END)
+    workflow.add_edge("error", "chatbot")  # let chatbot write the graceful reply
 
-    return workflow.compile()
+    return workflow.compile(checkpointer=checkpointer)
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +157,6 @@ async def run(query: str) -> str:
     mcp_client = MultiServerMCPClient(
         {
             "weather": {
-                # Adjust the path to wherever weather-mcp-server.py lives
                 "command": "python",
                 "args": ["mcp-server.py"],
                 "transport": "stdio",
@@ -144,9 +164,13 @@ async def run(query: str) -> str:
         }
     )
     tools = await mcp_client.get_tools()
-    agent = build_graph(tools)
-    result = await agent.ainvoke({"messages": [("user", query)]})
-    return result["messages"][-1].content
+    async with AsyncSqliteSaver.from_conn_string("weather_memory.db") as checkpointer:
+        agent = build_graph(tools, checkpointer=checkpointer)
+        config = {"configurable": {"thread_id": "session"}}
+        result = await agent.ainvoke(
+            {"messages": [("user", query)], "tool_call_count": 0}, config
+        )
+        return result["messages"][-1].content
 
 
 # ---------------------------------------------------------------------------

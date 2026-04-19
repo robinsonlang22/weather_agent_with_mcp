@@ -18,3 +18,6 @@ wheels/
 
 #testcode file
 testcode/
+
+# db
+*.db
